@@ -1,0 +1,25 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.14.36908.2 d17.14
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "MySQLtester", "MySQLtester\MySQLtester.csproj", "{7B9E3A38-697B-412A-9878-72E55C3FB2CD}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{7B9E3A38-697B-412A-9878-72E55C3FB2CD}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{7B9E3A38-697B-412A-9878-72E55C3FB2CD}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{7B9E3A38-697B-412A-9878-72E55C3FB2CD}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{7B9E3A38-697B-412A-9878-72E55C3FB2CD}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {AB19198E-E666-44E7-B3CD-33281284258D}
+	EndGlobalSection
+EndGlobal
