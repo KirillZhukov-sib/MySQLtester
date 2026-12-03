@@ -612,8 +612,16 @@ public class Solver
 
         int row = 2;
         int exportedCount = 0;
+        int excludedParentsCount = 0;
 
-        // Безопасное получение строковых значений
+        int transferredBendsCount = 0;
+        decimal transferredBendsAmount = 0;
+
+        const int pipePositionId = 19;
+        const int bendPositionId = 217;
+
+        // Безопасное получение строковых значений из MySQL
+
         string ReadString(MySqlDataReader reader, int index)
         {
             return reader.IsDBNull(index)
@@ -684,6 +692,7 @@ public class Solver
                         continue;
 
                     // Проверяем повторение систем
+
                     if (systemLookup.TryGetValue(
                             systemName, out var existing)
                         && (existing.Group != group
@@ -744,11 +753,6 @@ public class Solver
                 string positionIds =
                     ReadString(reader, 2);
 
-                // Например:
-                // "71, 143, 144, 147, 148, 184"
-                //
-                // Разбиваем перечень на отдельные PositionID
-
                 string[] positions = positionIds.Split(
                     new[] { ',' },
                     StringSplitOptions.RemoveEmptyEntries);
@@ -760,7 +764,6 @@ public class Solver
                     if (string.IsNullOrWhiteSpace(value))
                         continue;
 
-                    // Преобразуем строку в INT
                     if (!int.TryParse(
                             value,
                             NumberStyles.Integer,
@@ -772,8 +775,8 @@ public class Solver
                             $"Категория: '{categoryName}'.");
                     }
 
-                    // Проверяем, не относится ли один PositionID
-                    // одновременно к нескольким категориям
+                    // Проверяем принадлежность PositionID
+                    // к нескольким категориям
 
                     if (categoryLookup.TryGetValue(
                             positionId, out var existing)
@@ -798,6 +801,192 @@ public class Solver
             $"{categoryLookup.Count}");
 
         // ============================================================
+        // 2.1. Определение собственной категории элемента
+        // ============================================================
+
+        (int CategoryId, string CategoryName, bool IsFound)
+            GetOwnCategory(int? positionId)
+        {
+            if (positionId.HasValue &&
+                categoryLookup.TryGetValue(
+                    positionId.Value, out var category))
+            {
+                return (
+                    category.CategoryId,
+                    category.CategoryName,
+                    true);
+            }
+
+            return (
+                int.MaxValue,
+                "Без категории",
+                false);
+        }
+
+        // Проверяем, что Order состоит ровно из шести цифр
+
+        bool IsValidOrder(string order)
+        {
+            return order.Length == 6 &&
+                   order.All(c => c >= '0' && c <= '9');
+        }
+
+        // ============================================================
+        // 2.2. Справочник родительских элементов
+        //
+        // Ключ: WipCode + Order
+        //
+        // Загружаем всех потенциальных родителей,
+        // даже если они не должны отображаться в Excel.
+        // ============================================================
+
+        var parentLookup = new Dictionary<
+            (string WipCode, string Order),
+            HashSet<(
+                int CategoryId,
+                string CategoryName,
+                bool IsFound)>>();
+
+        using (var conn = new MySqlConnection(connStr))
+        {
+            conn.Open();
+
+            string query = @"
+            SELECT
+                WipCode,
+                `Order`,
+                PositionID
+            FROM testovk.OV11
+            WHERE RIGHT(TRIM(`Order`), 2) = '00';";
+
+            using var cmd = new MySqlCommand(query, conn);
+            using var reader = cmd.ExecuteReader();
+
+            while (reader.Read())
+            {
+                string wipCode =
+                    ReadString(reader, 0).Trim();
+
+                string order =
+                    ReadString(reader, 1).Trim();
+
+                int? positionId = reader.IsDBNull(2)
+                    ? (int?)null
+                    : reader.GetInt32(2);
+
+                if (!IsValidOrder(order))
+                    continue;
+
+                var category = GetOwnCategory(positionId);
+
+                var key = (wipCode, order);
+
+                if (!parentLookup.TryGetValue(
+                        key, out var categories))
+                {
+                    categories = new HashSet<(
+                        int CategoryId,
+                        string CategoryName,
+                        bool IsFound)>();
+
+                    parentLookup[key] = categories;
+                }
+
+                categories.Add(category);
+            }
+        }
+
+        Console.WriteLine(
+            $"Загружено ключей родительских элементов: " +
+            $"{parentLookup.Count}");
+
+        // ============================================================
+        // 2.3. Справочник настроек экспорта позиций
+        //
+        // PositionID -> (HasSlave, ParentAccount)
+        // ============================================================
+
+        var positionSettings = new Dictionary<int, (
+            bool HasSlave,
+            bool ParentAccount)>();
+
+        using (var conn = new MySqlConnection(connStr))
+        {
+            conn.Open();
+
+            string query = @"
+            SELECT
+                position_id,
+                position_hasslave,
+                position_parentaccount
+            FROM DBEDEQU.Equip_positions_pipes;";
+
+            using var cmd = new MySqlCommand(query, conn);
+            using var reader = cmd.ExecuteReader();
+
+            while (reader.Read())
+            {
+                int positionId = reader.GetInt32(0);
+
+                bool hasSlave =
+                    Convert.ToBoolean(reader.GetValue(1));
+
+                bool parentAccount =
+                    Convert.ToBoolean(reader.GetValue(2));
+
+                positionSettings[positionId] = (
+                    hasSlave,
+                    parentAccount);
+            }
+        }
+
+        Console.WriteLine(
+            $"Загружено настроек позиций: " +
+            $"{positionSettings.Count}");
+
+        // ============================================================
+        // 2.4. Проверка необходимости экспорта элемента
+        // ============================================================
+
+        bool ShouldExportElement(
+            int? positionId,
+            string order)
+        {
+            // Если PositionID отсутствует,
+            // оставляем элемент в спецификации
+
+            if (!positionId.HasValue)
+                return true;
+
+            // Комплектации не исключаем на основании
+            // флагов родительских позиций
+
+            bool isComponent =
+                IsValidOrder(order) &&
+                !order.EndsWith("00");
+
+            if (isComponent)
+                return true;
+
+            // Если позиция отсутствует в справочнике,
+            // оставляем её в спецификации
+
+            if (!positionSettings.TryGetValue(
+                    positionId.Value, out var settings))
+            {
+                return true;
+            }
+
+            // Исключаем родителя только при двух условиях:
+            //
+            // position_hasslave = 1
+            // position_parentaccount = 0
+
+            return !(settings.HasSlave &&
+                     !settings.ParentAccount);
+        }
+
+        // ============================================================
         // 3. Получение элементов из OV11
         // ============================================================
 
@@ -809,7 +998,10 @@ public class Solver
             string Article,
             string Manufacturer,
             string Units,
-            decimal Amount)>();
+            decimal Amount,
+            string Order,
+            string WipCode,
+            string Size)>();
 
         using (var conn = new MySqlConnection(connStr))
         {
@@ -824,7 +1016,10 @@ public class Solver
                 pipes_article,
                 pipes_manufacturer,
                 position_units,
-                Amount
+                Amount,
+                `Order`,
+                WipCode,
+                Size
             FROM testovk.OV11
             WHERE PositionID NOT IN (
                 159, 160, 164, 165, 168, 171
@@ -843,14 +1038,48 @@ public class Solver
                     ? (int?)null
                     : reader.GetInt32(1);
 
-                string systemName = ReadString(reader, 2).Trim();
-                string description = ReadString(reader, 3);
-                string article = ReadString(reader, 4);
-                string manufacturer = ReadString(reader, 5);
-                string units = ReadString(reader, 6);
+                string order =
+                    ReadString(reader, 8).Trim();
 
-                // Amount имеет тип VARCHAR(45)
-                // Преобразуем в decimal для суммирования
+                string wipCode =
+                    ReadString(reader, 9).Trim();
+
+                string size =
+                    ReadString(reader, 10).Trim();
+
+                // ----------------------------------------------------
+                // Проверяем необходимость экспорта элемента
+                //
+                // PositionID = 217 обязательно загружаем,
+                // так как его Amount потребуется для труб.
+                // ----------------------------------------------------
+
+                if (positionId != bendPositionId &&
+                    !ShouldExportElement(positionId, order))
+                {
+                    excludedParentsCount++;
+                    continue;
+                }
+
+                // Получаем остальные параметры элемента
+
+                string systemName =
+                    ReadString(reader, 2).Trim();
+
+                string description =
+                    ReadString(reader, 3);
+
+                string article =
+                    ReadString(reader, 4);
+
+                string manufacturer =
+                    ReadString(reader, 5);
+
+                string units =
+                    ReadString(reader, 6);
+
+                // Amount имеет тип VARCHAR(45).
+                // Преобразуем его в decimal.
 
                 string amountString = ReadString(reader, 7)
                     .Trim()
@@ -879,9 +1108,340 @@ public class Solver
                     article,
                     manufacturer,
                     units,
-                    amount));
+                    amount,
+                    order,
+                    wipCode,
+                    size));
             }
         }
+
+        Console.WriteLine(
+            $"Исключено родительских элементов: " +
+            $"{excludedParentsCount}");
+
+        // ============================================================
+        // 3.1. Определение итоговой категории элемента
+        //
+        // Самостоятельный элемент:
+        // категория определяется по собственному PositionID.
+        //
+        // Комплектация:
+        // категория наследуется от родительского элемента.
+        // ============================================================
+
+        (int CategoryId, string CategoryName, bool IsFound)
+            GetEffectiveCategory(
+                int? positionId,
+                string order,
+                string wipCode)
+        {
+            var ownCategory = GetOwnCategory(positionId);
+
+            if (!IsValidOrder(order))
+                return ownCategory;
+
+            // Самостоятельный элемент
+
+            if (order.EndsWith("00"))
+                return ownCategory;
+
+            // Комплектация:
+            // 120101 -> 120100
+            // 120102 -> 120100
+
+            string parentOrder =
+                order.Substring(0, 4) + "00";
+
+            var parentKey = (
+                wipCode,
+                parentOrder);
+
+            if (parentLookup.TryGetValue(
+                    parentKey, out var parentCategories))
+            {
+                // Категория родителя определена однозначно
+
+                if (parentCategories.Count == 1)
+                {
+                    return parentCategories.Single();
+                }
+
+                // Несколько родителей с разными категориями
+
+                Console.WriteLine(
+                    $"Внимание! Неоднозначная категория родителя. " +
+                    $"Order = {order}, " +
+                    $"ParentOrder = {parentOrder}, " +
+                    $"WipCode = {wipCode}");
+
+                return (
+                    int.MaxValue,
+                    "Без категории",
+                    false);
+            }
+
+            Console.WriteLine(
+                $"Не найден родительский элемент. " +
+                $"Order = {order}, " +
+                $"ParentOrder = {parentOrder}, " +
+                $"WipCode = {wipCode}");
+
+            // Оставляем собственную категорию элемента
+
+            return ownCategory;
+        }
+
+        // ============================================================
+        // 3.2. Перенос Amount изгибов труб к трубам
+        //
+        // PositionID = 217 -> PositionID = 19
+        //
+        // Условия соответствия:
+        // 1. Одинаковый SystemName.
+        // 2. Одинаковые первые две цифры Size.
+        //
+        // PositionID = 217 не записывается в Excel.
+        // ============================================================
+
+        // ------------------------------------------------------------
+        // 3.2.1. Получение диаметра из Size
+        //
+        // 16x2.2 -> 16
+        // 20x2.8 -> 20
+        // 25x3.5 -> 25
+        // 32x4.4 -> 32
+        // 16     -> 16
+        // ------------------------------------------------------------
+
+        string GetDiameter(string size)
+        {
+            size = size.Trim();
+
+            if (size.Length < 2)
+                return "";
+
+            string diameter = size.Substring(0, 2);
+
+            if (!diameter.All(c => c >= '0' && c <= '9'))
+                return "";
+
+            return diameter;
+        }
+
+        // Формируем ключ сопоставления трубы и изгиба
+
+        (string SystemName, string Diameter) GetPipeKey(
+            string systemName,
+            string size)
+        {
+            return (
+                systemName.Trim().ToUpperInvariant(),
+                GetDiameter(size));
+        }
+
+        // ------------------------------------------------------------
+        // 3.2.2. Справочник труб
+        //
+        // Ключ: SystemName + Diameter
+        // Значение: индексы труб в списке elements
+        // ------------------------------------------------------------
+
+        var pipeLookup = new Dictionary<
+            (string SystemName, string Diameter),
+            List<int>>();
+
+        for (int i = 0; i < elements.Count; i++)
+        {
+            var element = elements[i];
+
+            if (element.PositionId != pipePositionId)
+                continue;
+
+            var key = GetPipeKey(
+                element.SystemName,
+                element.Size);
+
+            // Пропускаем трубы с некорректным диаметром
+            // или отсутствующим именем системы
+
+            if (string.IsNullOrWhiteSpace(key.Diameter) ||
+                string.IsNullOrWhiteSpace(key.SystemName))
+            {
+                continue;
+            }
+
+            if (!pipeLookup.TryGetValue(
+                    key, out var indexes))
+            {
+                indexes = new List<int>();
+
+                pipeLookup[key] = indexes;
+            }
+
+            indexes.Add(i);
+        }
+
+        Console.WriteLine(
+            $"Загружено групп труб для переноса Amount: " +
+            $"{pipeLookup.Count}");
+
+        // ------------------------------------------------------------
+        // 3.2.3. Суммирование количества изгибов
+        //
+        // Ключ: SystemName + Diameter
+        // Значение: суммарный Amount изгибов
+        // ------------------------------------------------------------
+
+        var bendAmountLookup = new Dictionary<
+            (string SystemName, string Diameter),
+            decimal>();
+
+        foreach (var element in elements)
+        {
+            if (element.PositionId != bendPositionId)
+                continue;
+
+            var key = GetPipeKey(
+                element.SystemName,
+                element.Size);
+
+            // Проверяем корректность исходных данных
+
+            if (string.IsNullOrWhiteSpace(key.Diameter) ||
+                string.IsNullOrWhiteSpace(key.SystemName))
+            {
+                throw new InvalidOperationException(
+                    $"Невозможно определить диаметр " +
+                    $"или систему изгиба трубы. " +
+                    $"ID = {element.Id}, " +
+                    $"Size = '{element.Size}', " +
+                    $"SystemName = '{element.SystemName}'");
+            }
+
+            if (bendAmountLookup.TryGetValue(
+                    key, out decimal existingAmount))
+            {
+                bendAmountLookup[key] =
+                    existingAmount + element.Amount;
+            }
+            else
+            {
+                bendAmountLookup[key] = element.Amount;
+            }
+
+            transferredBendsCount++;
+        }
+
+        Console.WriteLine(
+            $"Сформировано групп изгибов: " +
+            $"{bendAmountLookup.Count}");
+
+        // ------------------------------------------------------------
+        // 3.2.4. Перенос количества изгибов к трубам
+        // ------------------------------------------------------------
+
+        foreach (var bend in bendAmountLookup)
+        {
+            var key = bend.Key;
+
+            decimal bendAmount = bend.Value;
+
+            // Ищем соответствующую трубу
+
+            if (!pipeLookup.TryGetValue(
+                    key, out var pipeIndexes))
+            {
+                throw new InvalidOperationException(
+                    $"Не найдена труба для изгиба. " +
+                    $"PositionID изгиба = {bendPositionId}, " +
+                    $"PositionID трубы = {pipePositionId}, " +
+                    $"SystemName = {key.SystemName}, " +
+                    $"Диаметр = {key.Diameter}, " +
+                    $"Amount = {bendAmount}");
+            }
+
+            // Проверяем, что найденные трубы относятся
+            // к одной итоговой позиции спецификации.
+            //
+            // Это защищает от переноса метража
+            // к произвольной марке или типу трубы.
+
+            var pipeVariants = pipeIndexes
+                .Select(index =>
+                {
+                    var pipe = elements[index];
+
+                    return (
+                        pipe.Description,
+                        pipe.Article,
+                        pipe.Manufacturer,
+                        pipe.Units,
+                        Category: GetEffectiveCategory(
+                            pipe.PositionId,
+                            pipe.Order,
+                            pipe.WipCode));
+                })
+                .Distinct()
+                .ToList();
+
+            if (pipeVariants.Count > 1)
+            {
+                throw new InvalidOperationException(
+                    $"Найдено несколько различных " +
+                    $"вариантов труб для изгиба. " +
+                    $"SystemName = {key.SystemName}, " +
+                    $"Диаметр = {key.Diameter}. " +
+                    $"Невозможно однозначно определить " +
+                    $"трубу для переноса Amount.");
+            }
+
+            // Выбираем только одну трубу.
+            //
+            // Количество изгибов нельзя прибавлять
+            // ко всем трубам, иначе оно будет
+            // многократно продублировано.
+
+            int targetIndex = pipeIndexes[0];
+
+            var targetPipe = elements[targetIndex];
+
+            decimal oldAmount = targetPipe.Amount;
+
+            // Прибавляем суммарное количество изгибов
+
+            targetPipe.Amount += bendAmount;
+
+            // ValueTuple является значимым типом,
+            // поэтому записываем элемент обратно в список
+
+            elements[targetIndex] = targetPipe;
+
+            transferredBendsAmount += bendAmount;
+
+            Console.WriteLine(
+                $"Перенос Amount изгибов: " +
+                $"Система = {key.SystemName}, " +
+                $"Диаметр = {key.Diameter}, " +
+                $"{oldAmount} + {bendAmount} = " +
+                $"{targetPipe.Amount}");
+        }
+
+        // ------------------------------------------------------------
+        // 3.2.5. Исключение изгибов из списка экспорта
+        //
+        // Исходные данные в MySQL не изменяются.
+        // ------------------------------------------------------------
+
+        elements.RemoveAll(
+            x => x.PositionId == bendPositionId);
+
+        Console.WriteLine(
+            $"Обработано изгибов труб: " +
+            $"{transferredBendsCount}");
+
+        Console.WriteLine(
+            $"Суммарный перенесённый Amount: " +
+            $"{transferredBendsAmount}");
 
         // ============================================================
         // 4. Назначение группы, подгруппы и категории
@@ -892,7 +1452,7 @@ public class Solver
             {
                 Element = element,
 
-                // Главная группа и подгруппа
+                // Главная группа и подгруппа по SystemName
 
                 Section = systemLookup.TryGetValue(
                     element.SystemName, out var section)
@@ -907,24 +1467,13 @@ public class Solver
                         SubGroupId: int.MaxValue
                     ),
 
-                // Категория по PositionID
+                // Категория с учетом родительских элементов
+                // и их комплектаций
 
-                Category = element.PositionId.HasValue
-                    && categoryLookup.TryGetValue(
-                        element.PositionId.Value,
-                        out var category)
-
-                    ? (
-                        CategoryId: category.CategoryId,
-                        CategoryName: category.CategoryName,
-                        IsFound: true
-                    )
-
-                    : (
-                        CategoryId: int.MaxValue,
-                        CategoryName: "Без категории",
-                        IsFound: false
-                    )
+                Category = GetEffectiveCategory(
+                    element.PositionId,
+                    element.Order,
+                    element.WipCode)
             })
             .ToList();
 
@@ -932,7 +1481,7 @@ public class Solver
         // 5. Вспомогательный метод записи заголовков
         //
         // level = 1 — главная группа
-        // level = 2 — подгруппа
+        // level = 2 — подгруппа системы
         // level = 3 — категория
         // ============================================================
 
@@ -944,38 +1493,52 @@ public class Solver
 
             cell.Style.Font.Bold = true;
             cell.Style.Font.Italic = false;
+
             cell.Style.Font.Underline =
                 XLFontUnderlineValues.None;
 
             cell.Style.Alignment.WrapText = true;
+
             cell.Style.Alignment.Horizontal =
                 XLAlignmentHorizontalValues.Left;
 
             switch (level)
             {
                 case 1:
+
                     // Главный заголовок
+
                     cell.Style.Font.FontSize = 12;
                     cell.Style.Alignment.Indent = 0;
+
                     break;
 
                 case 2:
+
                     // Подгруппа системы
+
                     cell.Style.Font.FontSize = 11;
                     cell.Style.Font.Italic = true;
                     cell.Style.Alignment.Indent = 1;
+
                     break;
 
                 case 3:
+
                     // Категория оборудования и материалов
+
                     cell.Style.Font.FontSize = 11;
+
                     cell.Style.Font.Underline =
                         XLFontUnderlineValues.Single;
+
                     cell.Style.Alignment.Indent = 2;
+
                     break;
             }
 
             // Остальные колонки заголовка оставляем пустыми
+
             for (int column = 3; column <= 7; column++)
             {
                 ws.Cell(row, column).Value = "";
@@ -996,9 +1559,12 @@ public class Solver
             string Article,
             string Manufacturer,
             string Units,
-            decimal Amount)> source)
+            decimal Amount,
+            string Order,
+            string WipCode,
+            string Size)> source)
         {
-            // Группировка по наименованию и артикулу
+            // Объединение по наименованию и артикулу
             // внутри текущей категории
 
             var groupedElements = source
@@ -1011,13 +1577,18 @@ public class Solver
 
             foreach (var group in groupedElements)
             {
-                string description = group.Key.Description;
-                string article = group.Key.Article;
+                string description =
+                    group.Key.Description;
 
-                // Суммируем количество
-                decimal totalAmount = group.Sum(x => x.Amount);
+                string article =
+                    group.Key.Article;
 
-                // Производители
+                // Суммируем количество элементов
+
+                decimal totalAmount =
+                    group.Sum(x => x.Amount);
+
+                // Получаем производителей
 
                 var manufacturers = group
                     .Select(x => x.Manufacturer)
@@ -1025,7 +1596,7 @@ public class Solver
                     .Distinct()
                     .ToList();
 
-                // Единицы измерения
+                // Получаем единицы измерения
 
                 var unitsList = group
                     .Select(x => x.Units)
@@ -1042,7 +1613,8 @@ public class Solver
                 // Проверяем различия производителей
                 // и единиц измерения
 
-                if (manufacturers.Count > 1 || unitsList.Count > 1)
+                if (manufacturers.Count > 1 ||
+                    unitsList.Count > 1)
                 {
                     Console.WriteLine(
                         $"Внимание! Различаются производители " +
@@ -1061,12 +1633,15 @@ public class Solver
                 ws.Cell(row, 7).Value = (double)totalAmount;
 
                 // Числовой формат без лишней запятой
+
                 ws.Cell(row, 7).Style.NumberFormat.Format =
                     "General";
 
                 // Обычное начертание элементов
+
                 ws.Cell(row, 2).Style.Font.Bold = false;
                 ws.Cell(row, 2).Style.Font.Italic = false;
+
                 ws.Cell(row, 2).Style.Font.Underline =
                     XLFontUnderlineValues.None;
 
@@ -1087,20 +1662,35 @@ public class Solver
 
             .GroupBy(x => x.Section.Group)
 
-            // Порядок главных групп
-            .OrderBy(g => g.Min(x => x.Section.GroupOrder))
+            .OrderBy(g => g.Min(
+                x => x.Section.GroupOrder))
 
-            .ThenBy(g => g.Min(x => x.Section.SubGroupId))
+            .ThenBy(g => g.Min(
+                x => x.Section.SubGroupId))
 
             .ThenBy(g => g.Key);
+
+        // ============================================================
+        // 7.1. Преобразование числа в римские цифры
+        // ============================================================
 
         string ToRoman(int number)
         {
             var romanNumbers = new (int Value, string Symbol)[]
             {
-                (1000, "M"),(900,  "CM"),(500,  "D"),(400,  "CD"),(100,  "C"),
-                (90,   "XC"),(50,   "L"),(40,   "XL"),(10,   "X"),
-                (9,    "IX"),(5,    "V"),(4,    "IV"),(1,    "I")
+            (1000, "M"),
+            (900,  "CM"),
+            (500,  "D"),
+            (400,  "CD"),
+            (100,  "C"),
+            (90,   "XC"),
+            (50,   "L"),
+            (40,   "XL"),
+            (10,   "X"),
+            (9,    "IX"),
+            (5,    "V"),
+            (4,    "IV"),
+            (1,    "I")
             };
 
             string result = "";
@@ -1116,21 +1706,23 @@ public class Solver
 
             return result;
         }
+
         // ============================================================
         // 8. Запись трёх уровней заголовков
         // ============================================================
 
-        // Счётчик главных групп
         int mainGroupNumber = 1;
 
         foreach (var mainGroup in mainGroups)
         {
             // --------------------------------------------------------
-            // УРОВЕНЬ 1. Главный заголовок с римской нумерацией
+            // УРОВЕНЬ 1. Главная группа
+            // Римская нумерация
             // --------------------------------------------------------
 
             WriteHeader(
-                $"{ToRoman(mainGroupNumber)}. {mainGroup.Key}", 1);
+                $"{ToRoman(mainGroupNumber)}. {mainGroup.Key}",
+                1);
 
             mainGroupNumber++;
 
@@ -1140,33 +1732,44 @@ public class Solver
             int subGroupNumber = 1;
 
             var subGroups = mainGroup
+
                 .GroupBy(x => x.Section.SubGroup)
+
                 .OrderBy(g => g.Min(
                     x => x.Section.SubGroupOrder))
+
                 .ThenBy(g => g.Min(
                     x => x.Section.SubGroupId))
+
                 .ThenBy(g => g.Key);
 
             foreach (var subGroup in subGroups)
             {
                 // ----------------------------------------------------
-                // УРОВЕНЬ 2. Подгруппа с обычной нумерацией
+                // УРОВЕНЬ 2. Подгруппа системы
+                // Арабская нумерация
                 // ----------------------------------------------------
 
                 WriteHeader(
-                    $"{subGroupNumber}. {subGroup.Key}", 2);
+                    $"{subGroupNumber}. {subGroup.Key}",
+                    2);
 
                 subGroupNumber++;
 
                 // Формируем категории внутри подгруппы
 
                 var categories = subGroup
+
                     .GroupBy(x => (
                         x.Category.CategoryId,
                         x.Category.CategoryName,
                         x.Category.IsFound))
 
+                    // Ненайденные категории всегда в конце
+
                     .OrderBy(g => !g.Key.IsFound)
+
+                    // Сортировка по Categories_pipes_parts.id
 
                     .ThenBy(g => g.Key.CategoryId)
 
@@ -1179,9 +1782,11 @@ public class Solver
                     // ------------------------------------------------
 
                     WriteHeader(
-                        category.Key.CategoryName, 3);
+                        category.Key.CategoryName,
+                        3);
 
-                    // Объединяем и записываем элементы
+                    // Объединяем и записываем элементы,
+                    // включая комплектации родительских семейств
 
                     WriteElements(
                         category.Select(x => x.Element));
@@ -1194,14 +1799,19 @@ public class Solver
         // ============================================================
 
         var ungroupedElements = classifiedElements
+
             .Where(x =>
                 string.IsNullOrWhiteSpace(x.Section.Group)
                 || string.IsNullOrWhiteSpace(x.Section.SubGroup))
+
             .Select(x => x.Element)
+
             .ToList();
 
         if (ungroupedElements.Count > 0)
         {
+            // Раздел без группы не нумеруется
+
             WriteHeader("Без группы", 1);
 
             WriteElements(ungroupedElements);
@@ -1213,10 +1823,14 @@ public class Solver
             // Выводим ненайденные имена систем
 
             var unknownSystems = ungroupedElements
-                .Select(x => string.IsNullOrWhiteSpace(x.SystemName)
-                    ? "[пустое имя системы]"
-                    : x.SystemName)
+
+                .Select(x =>
+                    string.IsNullOrWhiteSpace(x.SystemName)
+                        ? "[пустое имя системы]"
+                        : x.SystemName)
+
                 .Distinct()
+
                 .OrderBy(x => x);
 
             foreach (string system in unknownSystems)
@@ -1231,7 +1845,9 @@ public class Solver
         // ============================================================
 
         var unknownCategories = classifiedElements
+
             .Where(x => !x.Category.IsFound)
+
             .ToList();
 
         Console.WriteLine(
@@ -1239,14 +1855,18 @@ public class Solver
             $"{unknownCategories.Count}");
 
         var unknownPositionIds = unknownCategories
+
             .Select(x => x.Element.PositionId)
+
             .Distinct()
+
             .OrderBy(x => x);
 
         foreach (var positionId in unknownPositionIds)
         {
             Console.WriteLine(
-                $"Не найдена категория для PositionID: " +
+                $"Не определена итоговая категория " +
+                $"для элемента с PositionID: " +
                 $"{positionId?.ToString() ?? "NULL"}");
         }
 
@@ -1256,7 +1876,46 @@ public class Solver
 
         workbook.SaveAs(outputPath);
 
+        // ============================================================
+        // 12. Итоговая статистика экспорта
+        // ============================================================
+
+        Console.WriteLine();
+        Console.WriteLine("========================================");
+        Console.WriteLine("СТАТИСТИКА ФОРМИРОВАНИЯ СПЕЦИФИКАЦИИ");
+        Console.WriteLine("========================================");
+
         Console.WriteLine($"Создано: {outputPath}");
+
+        Console.WriteLine(
+            $"Загружено кодов систем: " +
+            $"{systemLookup.Count}");
+
+        Console.WriteLine(
+            $"Загружено категорий PositionID: " +
+            $"{categoryLookup.Count}");
+
+        Console.WriteLine(
+            $"Загружено настроек позиций: " +
+            $"{positionSettings.Count}");
+
+        Console.WriteLine(
+            $"Исходных элементов после SQL-фильтра: " +
+            $"{elements.Count +
+               excludedParentsCount +
+               transferredBendsCount}");
+
+        Console.WriteLine(
+            $"Исключено родительских элементов: " +
+            $"{excludedParentsCount}");
+
+        Console.WriteLine(
+            $"Обработано изгибов труб: " +
+            $"{transferredBendsCount}");
+
+        Console.WriteLine(
+            $"Перенесено Amount изгибов к трубам: " +
+            $"{transferredBendsAmount}");
 
         Console.WriteLine(
             $"Исходных элементов для экспорта: " +
@@ -1267,11 +1926,16 @@ public class Solver
             $"{exportedCount}");
 
         Console.WriteLine(
+            $"Количество строк заголовков: " +
+            $"{row - 2 - exportedCount}");
+
+        Console.WriteLine(
             $"Всего строк с заголовками: {row - 2}");
+
+        Console.WriteLine("========================================");
     }
 
     #endregion
-
 
     #region 8. Синхронизация с первчиной таблицей OV1
     private static void RefreshOv11(
